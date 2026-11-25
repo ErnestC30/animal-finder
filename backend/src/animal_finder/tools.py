@@ -10,7 +10,7 @@ from animal_finder.agents.feature_agent import (
     SearchFilters,
 )
 from animal_finder.agents.rerank_agent import initialize_rerank_agent
-from animal_finder.cache import RedisCache
+from animal_finder.cache import get_cache
 from animal_finder.models import Animal
 from animal_finder.agents.dependencies import ChatDeps
 
@@ -108,12 +108,12 @@ async def rerank_animals(
     return reranked[:RERANK_TOP_K]
 
 
-def load_session_filters(session_id: str | None) -> SearchFilters | None:
+async def load_session_filters(session_id: str | None) -> SearchFilters | None:
     if not session_id:
         return None
 
     try:
-        return RedisCache().retrieve_features(session_id)
+        return await get_cache().retrieve_features(session_id)
     except Exception:
         logger.exception("unable to load search filters for reranking")
         return None
@@ -157,7 +157,7 @@ async def retrieve_relevant_animals(
         for animal in animals
     ]
 
-    filters = load_session_filters(ctx.deps.session_id)
+    filters = await load_session_filters(ctx.deps.session_id)
 
     return await rerank_animals(query, filters, candidates)
 
@@ -168,12 +168,12 @@ async def extract_features(ctx: RunContext[ChatDeps], query: str) -> FeaturesOut
     formatted query that can be used for document retrieval.
     """
 
-    cache = RedisCache()
+    cache = get_cache()
     agent = initialize_features_agent()
 
     @agent.instructions
-    def current_search_features() -> str:
-        features = cache.retrieve_features(ctx.deps.session_id)
+    async def current_search_features() -> str:
+        features = await cache.retrieve_features(ctx.deps.session_id)
         if not features:
             return "There are no previous features to extract from. Start a new feature extraction."
 
@@ -188,7 +188,9 @@ async def extract_features(ctx: RunContext[ChatDeps], query: str) -> FeaturesOut
     result = await agent.run(query)
     output = result.output
 
-    cache.store_features(ctx.deps.session_id, output.search_filters.model_dump_json())
+    await cache.store_features(
+        ctx.deps.session_id, output.search_filters.model_dump_json()
+    )
 
     return output
 
@@ -198,5 +200,4 @@ async def search_new_animal(ctx: RunContext[ChatDeps], reason: str) -> None:
     Remove existing context in order to start a search for a new animal.
     `reason`: quote the user's words that signal a new search.
     """
-    cache = RedisCache()
-    cache.clear_session_features(ctx.deps.session_id)
+    await get_cache().clear_session_features(ctx.deps.session_id)

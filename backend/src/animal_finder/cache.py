@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-import redis
+import redis.asyncio as redis
 
 from animal_finder.agents.feature_agent import SearchFilters
 
@@ -22,28 +22,28 @@ class RedisCache:
     def _features_key(self, session_id: str) -> str:
         return f"{self.FEATURES_PREFIX}{session_id}"
 
-    def clear_session_features(self, session_id: str):
-        self.client.delete(self._features_key(session_id))
+    async def clear_session_features(self, session_id: str):
+        await self.client.delete(self._features_key(session_id))
 
-    def retrieve_features(self, session_id: str) -> SearchFilters | None:
-        features = self.client.get(self._features_key(session_id))
+    async def retrieve_features(self, session_id: str) -> SearchFilters | None:
+        features = await self.client.get(self._features_key(session_id))
 
         if features:
             return SearchFilters.model_validate_json(features)
 
-    def store_features(self, session_id: str, serialized_features: str):
-        self.client.set(
+    async def store_features(self, session_id: str, serialized_features: str):
+        await self.client.set(
             self._features_key(session_id), serialized_features, ex=60 * 60
         )  # 60 min ttl
 
-    def consume_token(
+    async def consume_token(
         self, key: str, capacity: int, refill_rate: float, cost: int = 1
     ) -> RateLimitResult:
         """
         Takes `cost` tokens from the bucket at `key` if it has enough.
         Raises redis.RedisError if Redis is unreachable.
         """
-        allowed, remaining, retry_after = self._token_bucket(
+        allowed, remaining, retry_after = await self._token_bucket(
             keys=[key], args=[capacity, refill_rate, cost]
         )
         return RateLimitResult(
@@ -51,6 +51,26 @@ class RedisCache:
             remaining=float(remaining),
             retry_after=float(retry_after),
         )
+
+    async def aclose(self):
+        await self.client.aclose()
+
+
+_cache: RedisCache | None = None
+
+
+def get_cache() -> RedisCache:
+    global _cache
+    if _cache is None:
+        _cache = RedisCache()
+    return _cache
+
+
+async def close_cache():
+    global _cache
+    if _cache is not None:
+        await _cache.aclose()
+        _cache = None
 
 
 # Token bucket, run atomically in Redis so concurrent requests can't both spend the

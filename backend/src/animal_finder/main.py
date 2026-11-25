@@ -19,7 +19,7 @@ from animal_finder.config import get_app_settings
 from animal_finder.database import sessionmanager, get_db
 
 from animal_finder.agents.chat_agent import initialize_chat_agent, ChatDeps
-from animal_finder.cache import RedisCache
+from animal_finder.cache import close_cache, get_cache
 from animal_finder.embedder import get_embedder
 from animal_finder.rate_limit import RateLimit
 
@@ -51,6 +51,7 @@ async def lifespan(app: FastAPI):
     yield
     # after application ends
     await sessionmanager.close()
+    await close_cache()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -142,7 +143,7 @@ async def reset_session(
     """
     if session_id:
         try:
-            RedisCache().clear_session_features(session_id)
+            await get_cache().clear_session_features(session_id)
         except Exception:
             # non-fatal: the cached filters also expire via TTL
             logger.exception("failed to clear session cache")
