@@ -68,7 +68,8 @@ async def main():
     Session = async_sessionmaker(engine, expire_on_commit=False)
 
     # Research on animal characteristics and store into database
-    animals = ["yak", "bison", "water buffalo", "antelope"]
+    animals = []
+
     agent = initialize_search_agent()
 
     try:

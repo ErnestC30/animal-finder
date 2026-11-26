@@ -138,16 +138,17 @@ async def reset_session(
     session_id: SessionCookie = None,
 ) -> None:
     """
-    Ends the caller's session: drops cached search filters and deletes the cookie.
+    Ends the caller's session: drops cached search filters and message history, and
+    deletes the cookie.
     The next /chat/stream request is issued a fresh session_id.
     """
     if session_id:
         try:
-            await get_cache().clear_session_features(session_id)
+            await get_cache().clear_session(session_id)
         except Exception:
-            # non-fatal: the cached filters also expire via TTL
+            # non-fatal: the cached session state also expires via TTL
             logger.exception("failed to clear session cache")
-    # attributes must match set_cookie for browsers to remove it
+
     settings = get_app_settings()
     response.delete_cookie(
         key=settings.cookie_key,
@@ -162,6 +163,8 @@ class ChatRequest(BaseModel):
         min_length=get_app_settings().prompt_min_length,
         max_length=get_app_settings().prompt_max_length,
     )
+    # replaces the session's last successful run instead of adding a new one
+    retry: bool = False
 
 
 @app.post(
@@ -194,9 +197,21 @@ async def stream_chat(
     """
     deps = ChatDeps(db=db, embedder=get_embedder(), session_id=session_id)
     agent = initialize_chat_agent()
+    cache = get_cache()
 
     try:
-        async with agent.run_stream(body.prompt, deps=deps) as result:
+        if body.retry:
+            await cache.drop_last_run(session_id)
+        history = await cache.load_history(session_id)
+    except Exception:
+        # non-fatal: answer without earlier context rather than failing the turn
+        logger.exception("failed to load chat history")
+        history = []
+
+    try:
+        async with agent.run_stream(
+            body.prompt, deps=deps, message_history=history
+        ) as result:
             async for text in result.stream_text():
                 yield ServerSentEvent(data=text)
         logger.debug("chat run messages: %s", result.all_messages())
@@ -210,5 +225,11 @@ async def stream_chat(
             event="error", data="Something went wrong while generating a reply."
         )
         return
+
+    # only completed runs are saved; errored or cancelled runs never reach here
+    try:
+        await cache.append_run(session_id, result.new_messages())
+    except Exception:
+        logger.exception("failed to save chat history")
 
     yield ServerSentEvent(event="done", data="")

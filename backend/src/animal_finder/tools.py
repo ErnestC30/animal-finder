@@ -112,6 +112,7 @@ async def _rerank_animals(
         return fallback
 
     reranked.sort(key=lambda x: x.rerank_score, reverse=True)
+    logger.info("reranked candidates before threshold filter: %r", reranked)
     filtered = [
         animal
         for animal in reranked
@@ -168,6 +169,8 @@ async def retrieve_relevant_animals(
         )
         for animal in animals
     ]
+
+    logger.info("unranked candidates for query %r: %r", query, candidates)
 
     filters = await _load_session_filters(ctx.deps.session_id)
 
