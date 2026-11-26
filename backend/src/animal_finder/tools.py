@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 CANDIDATE_POOL = 12
 # Number of animals returned after reranking (best match + 5 related)
 RERANK_TOP_K = 6
+# Minimum rerank score (0-10) an animal needs to be returned after reranking
+RERANK_SCORE_THRESHOLD = 7
 
 
 class AnimalData(BaseModel):
@@ -47,7 +49,7 @@ class AnimalData(BaseModel):
         )
 
 
-def build_rerank_prompt(
+def _build_rerank_prompt(
     query: str, filters: SearchFilters | None, candidates: list[AnimalData]
 ) -> str:
     """Build the reranker prompt. Candidate text is passed in full, without truncation."""
@@ -65,12 +67,17 @@ def build_rerank_prompt(
     )
 
 
-async def rerank_animals(
-    query: str, filters: SearchFilters | None, candidates: list[AnimalData]
+async def _rerank_animals(
+    query: str,
+    filters: SearchFilters | None,
+    candidates: list[AnimalData],
+    score_threshold: float = RERANK_SCORE_THRESHOLD,
 ) -> list[AnimalData]:
     """
-    Rerank retrieved candidates with the rerank agent and return the top RERANK_TOP_K.
-    Falls back to the original distance ordering if reranking fails or returns no valid ids.
+    Rerank retrieved candidates with the rerank agent, drop any without a score or
+    scored below score_threshold, and return the top RERANK_TOP_K.
+    Falls back to the unfiltered distance ordering (top RERANK_TOP_K) if reranking
+    fails or returns no valid ids.
     """
     if not candidates:
         return []
@@ -78,7 +85,7 @@ async def rerank_animals(
 
     try:
         agent = initialize_rerank_agent()
-        result = await agent.run(build_rerank_prompt(query, filters, candidates))
+        result = await agent.run(_build_rerank_prompt(query, filters, candidates))
     except Exception:
         logger.exception("reranking failed, falling back to distance ordering")
         return fallback
@@ -105,10 +112,15 @@ async def rerank_animals(
         return fallback
 
     reranked.sort(key=lambda x: x.rerank_score, reverse=True)
-    return reranked[:RERANK_TOP_K]
+    filtered = [
+        animal
+        for animal in reranked
+        if animal.rerank_score is not None and animal.rerank_score >= score_threshold
+    ]
+    return filtered[:RERANK_TOP_K]
 
 
-async def load_session_filters(session_id: str | None) -> SearchFilters | None:
+async def _load_session_filters(session_id: str | None) -> SearchFilters | None:
     if not session_id:
         return None
 
@@ -157,9 +169,9 @@ async def retrieve_relevant_animals(
         for animal in animals
     ]
 
-    filters = await load_session_filters(ctx.deps.session_id)
+    filters = await _load_session_filters(ctx.deps.session_id)
 
-    return await rerank_animals(query, filters, candidates)
+    return await _rerank_animals(query, filters, candidates)
 
 
 async def extract_features(ctx: RunContext[ChatDeps], query: str) -> FeaturesOutput:

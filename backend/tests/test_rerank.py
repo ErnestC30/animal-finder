@@ -9,9 +9,10 @@ from animal_finder.agents.rerank_agent import initialize_rerank_agent
 from animal_finder.config import AgentSettings, RerankAgentSettings
 from animal_finder.tools import (
     CANDIDATE_POOL,
+    RERANK_SCORE_THRESHOLD,
     RERANK_TOP_K,
     AnimalData,
-    rerank_animals,
+    _rerank_animals,
 )
 
 pytestmark = pytest.mark.anyio
@@ -38,6 +39,10 @@ def make_agent():
 
 def ranked(*ids: int) -> list[dict]:
     return [{"id": i, "score": 10 - n * 0.5, "reason": f"reason {i}"} for n, i in enumerate(ids)]
+
+
+def scored(*pairs: tuple[int, float]) -> list[dict]:
+    return [{"id": i, "score": score, "reason": f"reason {i}"} for i, score in pairs]
 
 
 def responding_with(ranked_items: list[dict], captured: dict | None = None):
@@ -68,7 +73,7 @@ async def test_reorders_candidates_by_llm_output(agent):
     candidates = make_candidates()
 
     with agent.override(model=responding_with(ranked(5, 2, 9))):
-        result = await rerank_animals(QUERY, FILTERS, candidates)
+        result = await _rerank_animals(QUERY, FILTERS, candidates)
 
     assert [a.id for a in result] == [5, 2, 9]
     assert result[0].rerank_score == 10
@@ -80,7 +85,7 @@ async def test_reorders_candidates_by_llm_output(agent):
 
 async def test_ignores_unknown_and_duplicate_ids(agent):
     with agent.override(model=responding_with(ranked(3, 999, 3, 1))):
-        result = await rerank_animals(QUERY, FILTERS, make_candidates())
+        result = await _rerank_animals(QUERY, FILTERS, make_candidates())
 
     assert [a.id for a in result] == [3, 1]
 
@@ -90,7 +95,7 @@ async def test_caps_results_at_top_k_from_candidate_pool(agent):
     assert len(candidates) == 12
 
     with agent.override(model=responding_with(ranked(*reversed(range(1, 13))))):
-        result = await rerank_animals(QUERY, FILTERS, candidates)
+        result = await _rerank_animals(QUERY, FILTERS, candidates)
 
     assert RERANK_TOP_K == 6
     assert [a.id for a in result] == [12, 11, 10, 9, 8, 7]
@@ -100,7 +105,7 @@ async def test_rerank_agent_has_no_tools(agent):
     captured: dict = {}
 
     with agent.override(model=responding_with(ranked(1), captured)):
-        await rerank_animals(QUERY, FILTERS, make_candidates())
+        await _rerank_animals(QUERY, FILTERS, make_candidates())
 
     info: AgentInfo = captured["info"]
     assert info.function_tools == []
@@ -114,7 +119,7 @@ async def test_prompt_contains_full_candidate_text_and_filters(agent):
     captured: dict = {}
 
     with agent.override(model=responding_with(ranked(1), captured)):
-        await rerank_animals(QUERY, FILTERS, candidates)
+        await _rerank_animals(QUERY, FILTERS, candidates)
 
     prompt = "".join(
         part.content
@@ -137,9 +142,11 @@ async def test_falls_back_to_distance_order_when_agent_raises(agent):
     candidates = make_candidates()
 
     with agent.override(model=FunctionModel(fail)):
-        result = await rerank_animals(QUERY, FILTERS, candidates)
+        result = await _rerank_animals(QUERY, FILTERS, candidates)
 
+    # Fallback is unfiltered: unscored candidates are kept, capped at top k
     assert result == candidates[:RERANK_TOP_K]
+    assert all(a.rerank_score is None for a in result)
 
 
 @pytest.mark.parametrize("ranked_items", [[], ranked(100, 200)])
@@ -147,9 +154,49 @@ async def test_falls_back_to_distance_order_when_no_valid_ids(agent, ranked_item
     candidates = make_candidates()
 
     with agent.override(model=responding_with(ranked_items)):
-        result = await rerank_animals(QUERY, FILTERS, candidates)
+        result = await _rerank_animals(QUERY, FILTERS, candidates)
 
     assert result == candidates[:RERANK_TOP_K]
+    assert all(a.rerank_score is None for a in result)
+
+
+async def test_drops_animals_below_default_threshold_after_sorting(agent):
+    assert RERANK_SCORE_THRESHOLD == 7
+    items = scored((1, 6.9), (2, 9), (3, 7), (4, 2), (5, 8.5))
+
+    with agent.override(model=responding_with(items)):
+        result = await _rerank_animals(QUERY, FILTERS, make_candidates())
+
+    # Sorted by score descending; threshold is inclusive
+    assert [a.id for a in result] == [2, 5, 3]
+
+
+async def test_respects_custom_score_threshold(agent):
+    items = scored((1, 4), (2, 9), (3, 5), (4, 3))
+
+    with agent.override(model=responding_with(items)):
+        result = await _rerank_animals(QUERY, FILTERS, make_candidates(), score_threshold=4)
+
+    assert [a.id for a in result] == [2, 3, 1]
+
+
+async def test_returns_empty_when_all_scores_below_threshold(agent):
+    items = scored((1, 6), (2, 3), (3, 0))
+
+    with agent.override(model=responding_with(items)):
+        result = await _rerank_animals(QUERY, FILTERS, make_candidates())
+
+    assert result == []
+
+
+async def test_caps_at_top_k_after_filtering(agent):
+    # 8 animals pass the threshold; only the top k by score are returned
+    items = scored(*[(i, 7 + i * 0.25) for i in range(1, 9)], (9, 1), (10, 2))
+
+    with agent.override(model=responding_with(items)):
+        result = await _rerank_animals(QUERY, FILTERS, make_candidates())
+
+    assert [a.id for a in result] == [8, 7, 6, 5, 4, 3]
 
 
 async def test_empty_candidates_skip_reranking(monkeypatch):
@@ -158,7 +205,7 @@ async def test_empty_candidates_skip_reranking(monkeypatch):
 
     monkeypatch.setattr(tools, "initialize_rerank_agent", should_not_be_called)
 
-    assert await rerank_animals(QUERY, FILTERS, []) == []
+    assert await _rerank_animals(QUERY, FILTERS, []) == []
 
 
 def test_rerank_settings_read_prefixed_env_vars(monkeypatch):
