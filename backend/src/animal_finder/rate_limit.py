@@ -1,10 +1,10 @@
 import logging
 import math
 
-import redis
+import redis.asyncio as redis
 from fastapi import HTTPException, Request, Response, status
 
-from animal_finder.cache import RedisCache
+from animal_finder.cache import get_cache
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +22,6 @@ class RateLimit:
     This is a dependency rather than a decorator: on a generator (streaming)
     endpoint, a wrapper would only run once streaming starts, after the 200 status
     is sent, too late to return a 429. Dependencies run before the response starts.
-
-    `__call__` is a sync `def` on purpose: FastAPI runs sync dependencies in its
-    threadpool, so the blocking Redis call doesn't stall the event loop.
     """
 
     def __init__(self, scope: str, capacity: int, refill_rate: float):
@@ -36,12 +33,12 @@ class RateLimit:
         self.capacity = capacity
         self.refill_rate = refill_rate
 
-    def __call__(self, request: Request, response: Response) -> None:
+    async def __call__(self, request: Request, response: Response) -> None:
         # behind a trusted proxy, ProxyHeadersMiddleware has already set this from X-Forwarded-For
         ip = request.client.host if request.client else "unknown"
 
         try:
-            result = RedisCache().consume_token(
+            result = await get_cache().consume_token(
                 f"ratelimit:{self.scope}:{ip}", self.capacity, self.refill_rate
             )
         except redis.RedisError:

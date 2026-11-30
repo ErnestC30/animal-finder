@@ -41,17 +41,20 @@ function parseEvent(block: string): SseEvent | null {
  *
  * Resolves when the backend sends `done`. Rejects on HTTP errors, an `error` event, or a
  * stream that closes without `done`. Aborting `signal` rejects with an `AbortError`.
+ *
+ * `retry` tells the backend to replace its last saved turn instead of adding a new one.
  */
 export async function streamChat(
   prompt: string,
   onText: (text: string) => void,
   signal: AbortSignal,
+  { retry = false }: { retry?: boolean } = {},
 ): Promise<void> {
   const response = await fetch("/api/chat/stream", {
     method: "POST",
     signal,
     headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify({ prompt, retry }),
   });
   if (response.status === 429) {
     throw new RateLimitError();

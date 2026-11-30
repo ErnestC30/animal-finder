@@ -29,7 +29,7 @@ def initialize_rerank_agent(settings: AgentSettings | None = None):
        Do not use web search, outside sources, or your own general knowledge about the animal.
     2. If a feature is not mentioned in a candidate's text, treat it as unknown - not as a match.
     3. Score each candidate from 0 to 10 based on how well its text matches the query and the included features.
-    4. Strongly penalise, or omit entirely, any candidate whose text matches an excluded feature.
+    4. Strongly penalise any candidate whose text matches an excluded feature.
     5. Only return ids from the provided candidates. Never invent new animals or ids.
     6. Order the results from best match to worst match.
     7. Each reason must be short and cite something stated in that candidate's text.

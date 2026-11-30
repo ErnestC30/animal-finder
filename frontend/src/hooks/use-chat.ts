@@ -24,9 +24,12 @@ export function useChat() {
     [],
   );
 
-  /** Streams a reply to `prompt` into a new assistant message. */
+  /**
+   * Streams a reply to `prompt` into a new assistant message. `retry` replaces the
+   * backend's last saved turn (only set it when that turn completed and was saved).
+   */
   const runAssistantTurn = useCallback(
-    async (prompt: string) => {
+    async (prompt: string, retry = false) => {
       const assistantId = createMessageId();
       setMessages((prev) => [
         ...prev,
@@ -47,6 +50,7 @@ export function useChat() {
           prompt,
           (text) => updateMessage(assistantId, { content: text }),
           controller.signal,
+          { retry },
         );
         updateMessage(assistantId, { status: "done" });
       } catch (error) {
@@ -95,7 +99,10 @@ export function useChat() {
       const prompt = messages.findLast((m) => m.role === "user")?.content;
       if (!prompt) return;
       setMessages((prev) => prev.filter((m) => m.id !== id));
-      void runAssistantTurn(prompt);
+      // the backend saves only completed turns, so an errored or stopped reply has
+      // nothing to replace; asking it to would drop the turn before instead
+      const saved = last.status === "done" && !last.stopped;
+      void runAssistantTurn(prompt, saved);
     },
     [messages, runAssistantTurn, status],
   );
