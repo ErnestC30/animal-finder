@@ -1,7 +1,9 @@
 import logging
+from typing import Literal
+
 from pydantic_ai import RunContext
 from sqlalchemy import select
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 from animal_finder.agents.feature_agent import (
@@ -26,6 +28,8 @@ CANDIDATE_POOL = 12
 RERANK_TOP_K = 6
 # Minimum rerank score (0-10) an animal needs to be returned after reranking
 RERANK_SCORE_THRESHOLD = 7
+# Maximum number of partial name matches considered by lookup_animal
+LOOKUP_MATCH_LIMIT = 5
 
 
 class AnimalData(BaseModel):
@@ -224,3 +228,137 @@ async def search_new_animal(ctx: RunContext[ChatDeps], reason: str) -> None:
     """
     ctx.deps.pending_features = None
     ctx.deps.features_reset = True
+
+
+class AnimalRecord(BaseModel):
+    id: int
+    name: str
+    text: str | None = None
+
+
+class AnimalLookup(BaseModel):
+    status: Literal["found", "ambiguous", "not_found"]
+    animal: AnimalRecord | None = None
+    candidates: list[str] = Field(default_factory=list)
+
+
+def _normalize(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _typo_tolerance(value: str) -> int:
+    """Edits allowed for a fuzzy match: none for very short words, where one edit
+    already turns one animal into another ("cat" -> "bat")."""
+    if len(value) <= 3:
+        return 0
+    if len(value) <= 6:
+        return 1
+    return 2
+
+
+def _edit_distance(a: str, b: str, max_distance: int) -> int:
+    """Levenshtein distance, giving up early once it is certain to exceed max_distance
+    (returns max_distance + 1 in that case)."""
+    if abs(len(a) - len(b)) > max_distance:
+        return max_distance + 1
+    previous = list(range(len(b) + 1))
+    for i, char_a in enumerate(a, start=1):
+        current = [i]
+        for j, char_b in enumerate(b, start=1):
+            current.append(
+                min(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + (char_a != char_b),
+                )
+            )
+        if min(current) > max_distance:
+            return max_distance + 1
+        previous = current
+    return previous[-1]
+
+
+def _is_close(query: str, target: str) -> bool:
+    tolerance = _typo_tolerance(query)
+    return _edit_distance(query, target, tolerance) <= tolerance
+
+
+def _matches_words(query: str, name: str) -> bool:
+    """Every query word matches a whole word of the name, allowing typos.
+    Substrings never count, so "ant" does not match "Elephant"."""
+    name_words = name.split()
+    return all(
+        any(_is_close(word, name_word) for name_word in name_words)
+        for word in query.split()
+    )
+
+
+def _resolve_lookup(
+    name: str, animals: list[AnimalRecord]
+) -> tuple[str, list[AnimalRecord]]:
+    """
+    Resolve a name against the stored animals:
+    - "found" (one animal): exact match only (ignoring case and spacing)
+    - "ambiguous" (suggestions for the user to confirm): full names within the typo
+      tolerance, closest first ("red kangeroo" -> "Red Kangaroo"), then whole-word
+      matches, shortest first ("kangaroo" -> "Red Kangaroo", "Tree Kangaroo")
+    - "not_found"
+    """
+    query = _normalize(name)
+    exact = [animal for animal in animals if _normalize(animal.name) == query]
+    if exact:
+        return "found", exact[:1]
+
+    tolerance = _typo_tolerance(query)
+    typo_matches: list[tuple[int, AnimalRecord]] = []
+    for animal in animals:
+        distance = _edit_distance(query, _normalize(animal.name), tolerance)
+        if distance <= tolerance:
+            typo_matches.append((distance, animal))
+    typo_matches.sort(key=lambda match: (match[0], match[1].name))
+
+    word_matches = sorted(
+        (a for a in animals if _matches_words(query, _normalize(a.name))),
+        key=lambda a: (len(a.name), a.name),
+    )
+
+    suggestions: list[AnimalRecord] = []
+    for animal in [animal for _, animal in typo_matches] + word_matches:
+        if animal not in suggestions:
+            suggestions.append(animal)
+    if suggestions:
+        return "ambiguous", suggestions[:LOOKUP_MATCH_LIMIT]
+    return "not_found", []
+
+
+async def lookup_animal(ctx: RunContext[ChatDeps], name: str) -> AnimalLookup:
+    """
+    Look up an animal stored in the database by name, to answer a question about it.
+    `name`: the animal's common name in singular form (e.g. "Red Kangaroo").
+    Returns status "found" with the animal's stored text, "ambiguous" with candidate
+    names to confirm with the user, or "not_found" if the database has no such animal.
+    """
+    ctx.deps.animal_looked_up = True
+    if not name.strip():
+        return AnimalLookup(status="not_found")
+
+    # names only: the matching is done in Python, so no Postgres extension is needed
+    names = await ctx.deps.db.execute(select(Animal.id, Animal.name))
+    animals = [AnimalRecord(id=row.id, name=row.name) for row in names.all()]
+    status, matches = _resolve_lookup(name, animals)
+    logger.info(
+        "lookup_animal %r -> %s %r", name, status, [animal.name for animal in matches]
+    )
+
+    if status != "found":
+        return AnimalLookup(
+            status=status, candidates=[animal.name for animal in matches]
+        )
+
+    text = await ctx.deps.db.scalar(
+        select(Animal.text).where(Animal.id == matches[0].id)
+    )
+    return AnimalLookup(
+        status="found",
+        animal=matches[0].model_copy(update={"text": text}),
+    )

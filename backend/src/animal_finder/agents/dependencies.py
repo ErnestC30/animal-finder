@@ -12,3 +12,4 @@ class ChatDeps:
     session_id: str | None
     pending_features: SearchFilters | None = None
     features_reset: bool = False
+    animal_looked_up: bool = False
