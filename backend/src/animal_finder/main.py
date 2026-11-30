@@ -226,9 +226,15 @@ async def stream_chat(
         )
         return
 
-    # only completed runs are saved; errored or cancelled runs never reach here
+    # only completed runs are saved; errored or cancelled runs never reach here, so
+    # their history and the feature changes staged in deps are both discarded
     try:
-        await cache.append_run(session_id, result.new_messages())
+        await cache.append_run(
+            session_id,
+            result.new_messages(),
+            features=deps.pending_features,
+            reset_features=deps.features_reset,
+        )
     except Exception:
         logger.exception("failed to save chat history")
 

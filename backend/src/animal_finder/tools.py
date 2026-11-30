@@ -121,12 +121,21 @@ async def _rerank_animals(
     return filtered[:RERANK_TOP_K]
 
 
-async def _load_session_filters(session_id: str | None) -> SearchFilters | None:
-    if not session_id:
+async def _current_filters(deps: ChatDeps) -> SearchFilters | None:
+    """
+    The session's features as seen by this run: features staged earlier in the run
+    take precedence over the committed features in the cache.
+    """
+    if deps.pending_features is not None or deps.features_reset:
+        return deps.pending_features
+    if not deps.session_id:
         return None
+    return await get_cache().retrieve_features(deps.session_id)
 
+
+async def _load_session_filters(deps: ChatDeps) -> SearchFilters | None:
     try:
-        return await get_cache().retrieve_features(session_id)
+        return await _current_filters(deps)
     except Exception:
         logger.exception("unable to load search filters for reranking")
         return None
@@ -172,7 +181,7 @@ async def retrieve_relevant_animals(
 
     logger.info("unranked candidates for query %r: %r", query, candidates)
 
-    filters = await _load_session_filters(ctx.deps.session_id)
+    filters = await _load_session_filters(ctx.deps)
 
     return await _rerank_animals(query, filters, candidates)
 
@@ -183,12 +192,11 @@ async def extract_features(ctx: RunContext[ChatDeps], query: str) -> FeaturesOut
     formatted query that can be used for document retrieval.
     """
 
-    cache = get_cache()
     agent = initialize_features_agent()
 
     @agent.instructions
     async def current_search_features() -> str:
-        features = await cache.retrieve_features(ctx.deps.session_id)
+        features = await _current_filters(ctx.deps)
         if not features:
             return "There are no previous features to extract from. Start a new feature extraction."
 
@@ -203,9 +211,8 @@ async def extract_features(ctx: RunContext[ChatDeps], query: str) -> FeaturesOut
     result = await agent.run(query)
     output = result.output
 
-    await cache.store_features(
-        ctx.deps.session_id, output.search_filters.model_dump_json()
-    )
+    # staged only; committed to the cache by the caller once the whole run completes
+    ctx.deps.pending_features = output.search_filters
 
     return output
 
@@ -215,4 +222,5 @@ async def search_new_animal(ctx: RunContext[ChatDeps], reason: str) -> None:
     Remove existing context in order to start a search for a new animal.
     `reason`: quote the user's words that signal a new search.
     """
-    await get_cache().clear_session_features(ctx.deps.session_id)
+    ctx.deps.pending_features = None
+    ctx.deps.features_reset = True

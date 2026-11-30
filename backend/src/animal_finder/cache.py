@@ -50,20 +50,39 @@ class RedisCache:
             for message in ModelMessagesTypeAdapter.validate_json(run)
         ]
 
-    async def append_run(self, session_id: str, messages: list[ModelMessage]):
+    async def append_run(
+        self,
+        session_id: str,
+        messages: list[ModelMessage],
+        features: SearchFilters | None = None,
+        reset_features: bool = False,
+    ):
         """
-        Appends one agent run's messages to the session's history.
+        Appends one agent run's messages to the session's history and commits the
+        feature changes the run made, in a single transaction.
+
+        - `features`: replaces the session's stored features
+        - `reset_features` (with no `features`): deletes the stored features
+        - neither: keeps the stored features and refreshes their TTL so the history
+          and features keys expire together
 
         Each list element holds a whole run, so trimming to HISTORY_MAX_RUNS never
-        separates a tool call from its result. Also refreshes the features TTL so the
-        two keys expire together.
+        separates a tool call from its result.
         """
         history_key = self._history_key(session_id)
+        features_key = self._features_key(session_id)
         async with self.client.pipeline(transaction=True) as pipe:
             pipe.rpush(history_key, ModelMessagesTypeAdapter.dump_json(messages))
             pipe.ltrim(history_key, -HISTORY_MAX_RUNS, -1)
             pipe.expire(history_key, SESSION_TTL_SECONDS)
-            pipe.expire(self._features_key(session_id), SESSION_TTL_SECONDS)
+            if features is not None:
+                pipe.set(
+                    features_key, features.model_dump_json(), ex=SESSION_TTL_SECONDS
+                )
+            elif reset_features:
+                pipe.delete(features_key)
+            else:
+                pipe.expire(features_key, SESSION_TTL_SECONDS)
             await pipe.execute()
 
     async def drop_last_run(self, session_id: str):
