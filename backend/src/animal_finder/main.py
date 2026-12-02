@@ -22,6 +22,7 @@ from animal_finder.agents.chat_agent import initialize_chat_agent, ChatDeps
 from animal_finder.cache import close_cache, get_cache
 from animal_finder.embedder import get_embedder
 from animal_finder.rate_limit import RateLimit
+from animal_finder.tools import compact_for_history
 
 """
 USEFUL LINKS:
@@ -231,7 +232,7 @@ async def stream_chat(
     try:
         await cache.append_run(
             session_id,
-            result.new_messages(),
+            compact_for_history(result.new_messages()),
             features=deps.pending_features,
             reset_features=deps.features_reset,
         )

@@ -1,7 +1,10 @@
 import logging
-from typing import Literal
+from dataclasses import replace
+from typing import Any, Literal
 
 from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_core import to_jsonable_python
 from sqlalchemy import select
 from pydantic import BaseModel, Field
 
@@ -362,3 +365,45 @@ async def lookup_animal(ctx: RunContext[ChatDeps], name: str) -> AnimalLookup:
         status="found",
         animal=matches[0].model_copy(update={"text": text}),
     )
+
+
+# Tools whose results carry full animal text, which is stripped before saving history
+_TEXT_HEAVY_TOOLS = frozenset({retrieve_relevant_animals.__name__, lookup_animal.__name__})
+OMITTED_TEXT = "[omitted from history; call 'lookup_animal' for the full text]"
+
+
+def _strip_text(value: Any) -> Any:
+    """Replaces every non-empty `text` field in a JSON-like value with OMITTED_TEXT."""
+    if isinstance(value, dict):
+        return {
+            key: OMITTED_TEXT if key == "text" and item else _strip_text(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_strip_text(item) for item in value]
+    return value
+
+
+def compact_for_history(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """
+    Returns a copy of a run's messages with the animal text removed from the results
+    of the search and lookup tools, so saved history doesn't replay full descriptions
+    on every later turn. Ids, names and rerank scores/reasons are kept, and the
+    model's replies are untouched. The input messages are not modified.
+    """
+
+    def is_text_heavy(part) -> bool:
+        return isinstance(part, ToolReturnPart) and part.tool_name in _TEXT_HEAVY_TOOLS
+
+    compacted: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(map(is_text_heavy, message.parts)):
+            parts = [
+                replace(part, content=_strip_text(to_jsonable_python(part.content)))
+                if is_text_heavy(part)
+                else part
+                for part in message.parts
+            ]
+            message = replace(message, parts=parts)
+        compacted.append(message)
+    return compacted
